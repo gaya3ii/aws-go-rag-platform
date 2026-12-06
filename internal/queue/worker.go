@@ -3,16 +3,27 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
+	brtypes "github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
 	"github.com/gaya3ii/aws-go-rag-platform/internal/store"
+)
+
+const (
+	// Must match the maxReceiveCount in the queue's redrive policy.
+	maxAttempts    = 3
+	defaultModelID = "us.amazon.nova-micro-v1:0"
 )
 
 type WorkerPool struct {
@@ -86,7 +97,10 @@ func (w *WorkerPool) pollQueue(ctx context.Context) {
 			output, err := w.sqsClient.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 				QueueUrl:            aws.String(w.queueURL),
 				MaxNumberOfMessages: 10,
-				WaitTimeSeconds:     20, // SQS Long Polling
+				MessageSystemAttributeNames: []types.MessageSystemAttributeName{
+					types.MessageSystemAttributeNameApproximateReceiveCount,
+				},
+				WaitTimeSeconds: 20, // SQS Long Polling
 			})
 			if err != nil {
 				if ctx.Err() != nil {
@@ -113,9 +127,17 @@ func (w *WorkerPool) processMessage(ctx context.Context, workerID int, msg types
 		return
 	}
 
+	attempt := 1
+	if v, ok := msg.Attributes[string(types.MessageSystemAttributeNameApproximateReceiveCount)]; ok {
+		if n, err := strconv.Atoi(v); err == nil {
+			attempt = n
+		}
+	}
+
 	var job InferenceJob
 	if err := json.Unmarshal([]byte(*msg.Body), &job); err != nil {
-		log.Printf("[Worker %d] Malformed JSON payload: %v", workerID, err)
+		// Poison message: never delete; SQS redrives it to the DLQ after maxReceiveCount.
+		log.Printf("[Worker %d] Malformed JSON payload (attempt %d): %v", workerID, attempt, err)
 		return
 	}
 
@@ -124,11 +146,16 @@ func (w *WorkerPool) processMessage(ctx context.Context, workerID int, msg types
 	log.Printf("[Worker %d] Processing Job %s for User %s", workerID, job.JobID, job.UserID)
 
 	// 2. Invoke Bedrock LLM (or mock for local testing)
-	response, err := w.invokeBedrock(ctx, job.Prompt)
+	response, err := w.invokeBedrock(ctx, job)
 	if err != nil {
-		log.Printf("[Worker %d] Bedrock execution failed for Job %s: %v", workerID, job.JobID, err)
-		_ = w.dynamoStore.UpdateJobStatus(ctx, job.JobID, "FAILED", "", err.Error())
-		return
+		log.Printf("[Worker %d] Bedrock failed for Job %s (attempt %d/%d): %v", workerID, job.JobID, attempt, maxAttempts, err)
+		if attempt >= maxAttempts {
+			// Final attempt: record FAILED. Message is left undeleted so SQS moves it to the DLQ.
+			_ = w.dynamoStore.UpdateJobStatus(ctx, job.JobID, "FAILED", "", err.Error())
+		} else {
+			_ = w.dynamoStore.UpdateJobStatus(ctx, job.JobID, "RETRYING", "", err.Error())
+		}
+		return // not deleted -> redelivered after the visibility timeout
 	}
 
 	// 3. Save output & update state to COMPLETED
@@ -143,9 +170,56 @@ func (w *WorkerPool) processMessage(ctx context.Context, workerID int, msg types
 	log.Printf("[Worker %d] Job %s successfully processed and persisted!", workerID, job.JobID)
 }
 
-func (w *WorkerPool) invokeBedrock(ctx context.Context, prompt string) (string, error) {
-	// Stub response for local testing; replace with actual Bedrock InvokeModel API call
-	return "Bedrock response generated for: " + prompt, nil
+func (w *WorkerPool) invokeBedrock(ctx context.Context, job InferenceJob) (string, error) {
+	// Set MOCK_BEDROCK=true to skip the real call for local testing.
+	if os.Getenv("MOCK_BEDROCK") == "true" {
+		return "Bedrock response generated for: " + job.Prompt, nil
+	}
+
+	modelID := job.ModelID
+	if modelID == "" {
+		modelID = os.Getenv("BEDROCK_MODEL_ID")
+	}
+	if modelID == "" {
+		modelID = defaultModelID
+	}
+
+	inferenceCfg := &brtypes.InferenceConfiguration{}
+	if job.MaxTokens > 0 {
+		inferenceCfg.MaxTokens = aws.Int32(job.MaxTokens)
+	} else {
+		inferenceCfg.MaxTokens = aws.Int32(512)
+	}
+	if job.Temperature > 0 {
+		inferenceCfg.Temperature = aws.Float32(job.Temperature)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	out, err := w.bedrockClient.Converse(ctx, &bedrockruntime.ConverseInput{
+		ModelId: aws.String(modelID),
+		Messages: []brtypes.Message{{
+			Role:    brtypes.ConversationRoleUser,
+			Content: []brtypes.ContentBlock{&brtypes.ContentBlockMemberText{Value: job.Prompt}},
+		}},
+		InferenceConfig: inferenceCfg,
+	})
+	if err != nil {
+		return "", fmt.Errorf("bedrock converse: %w", err)
+	}
+
+	msg, ok := out.Output.(*brtypes.ConverseOutputMemberMessage)
+	if !ok {
+		return "", fmt.Errorf("unexpected bedrock output type %T", out.Output)
+	}
+	var sb strings.Builder
+	for _, block := range msg.Value.Content {
+		if t, ok := block.(*brtypes.ContentBlockMemberText); ok {
+			sb.WriteString(t.Value)
+		}
+	}
+	return sb.String(), nil
 }
 
 func (w *WorkerPool) deleteMessage(ctx context.Context, receiptHandle *string) {
