@@ -11,7 +11,10 @@ Designed to handle heavy AI inference workloads by decoupling client HTTP reques
 * **Asynchronous Non-Blocking Engine:** Clients receive an immediate `202 Accepted` acknowledgement with a `job_id` and poll endpoint, preventing HTTP timeouts on long-running LLM completions.
 * **Strict Message Ordering & Deduplication:** AWS SQS FIFO queue with `MessageGroupId` and content/ID-based deduplication ensures single-instance execution per request.
 * **Controlled Concurrency & Cost Optimization:** Managed Go worker pool with `goroutines`, channels, and long polling (`WaitTimeSeconds: 20`) minimizes API polling overhead and stays within AWS Free Tier thresholds.
-* **Persistent Lifecycle State Tracking:** DynamoDB maintains job states (`PENDING` $\rightarrow$ `PROCESSING` $\rightarrow$ `COMPLETED` / `FAILED`) using expression attribute aliasing (`#resp`, `#s`) to manage database keywords safely.
+* **Persistent Lifecycle State Tracking:** DynamoDB maintains job states (`PENDING` $\rightarrow$ `PROCESSING` $\rightarrow$ `COMPLETED` / `RETRYING` $\rightarrow$ `FAILED`) using expression attribute aliasing (`#resp`, `#s`) to manage database keywords safely.
+* **Retries & Dead-Letter Queue:** Failed jobs are redelivered by SQS (visibility timeout) and tracked via `ApproximateReceiveCount`. After 3 attempts the job is marked `FAILED` and SQS moves the message to a FIFO DLQ. Malformed payloads are dead-lettered too.
+* **Real Bedrock Inference:** Uses the Bedrock Converse API (default model `us.amazon.nova-micro-v1:0`), honouring per-job `model_id`, `max_tokens` and `temperature`.
+* **Parallel FIFO Groups:** Each job uses its own `MessageGroupId` (the `job_id`), so workers process jobs concurrently and a failing job never blocks others.
 * **Graceful Worker Shutdown:** Intercepts `SIGINT`/`SIGTERM` OS signals via `sync.WaitGroup` to allow active Bedrock jobs to complete before shutting down worker processes.
 
 ---
@@ -60,11 +63,23 @@ aws-go-rag-platform/
 ### Provision AWS Resources (CLI)
 
 ```text
-Create SQS FIFO Queue
+# 1. Create the dead-letter queue (must be FIFO)
+aws sqs create-queue \
+  --queue-name rag-jobs-dlq.fifo \
+  --attributes FifoQueue=true \
+  --region us-east-1
+
+# 2. Create the main FIFO queue with a redrive policy (maxReceiveCount must match maxAttempts=3 in worker.go)
+# Replace <YOUR_ACCOUNT_ID> with your AWS account ID
 aws sqs create-queue \
   --queue-name rag-jobs.fifo \
-  --attributes FifoQueue=true,ContentBasedDeduplication=true \
-  --region us-east-1
+  --region us-east-1 \
+  --attributes '{
+    "FifoQueue":"true",
+    "ContentBasedDeduplication":"true",
+    "VisibilityTimeout":"60",
+    "RedrivePolicy":"{\"deadLetterTargetArn\":\"arn:aws:sqs:us-east-1:<YOUR_ACCOUNT_ID>:rag-jobs-dlq.fifo\",\"maxReceiveCount\":\"3\"}"
+  }'
 
 # Create DynamoDB State Table
 aws dynamodb create-table \
@@ -80,17 +95,23 @@ aws dynamodb create-table \
 Create a `.env` file in the repository root:
 
 ```env
-SQS_QUEUE_URL=[https://sqs.us-east-1.amazonaws.com/](https://sqs.us-east-1.amazonaws.com/)<YOUR_ACCOUNT_ID>/rag-jobs.fifo
+SQS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/<YOUR_ACCOUNT_ID>/rag-jobs.fifo
 AWS_REGION=us-east-1
 AWS_PROFILE=default
+# Optional
+BEDROCK_MODEL_ID=us.amazon.nova-micro-v1:0
+MOCK_BEDROCK=false   # true = skip Bedrock and return a stub (offline testing)
 
 ```
-### Option A: Launch Containers
+> Bedrock model access for Nova Micro must be enabled in your AWS account (us-east-1).
+> The `go run` options export variables manually, e.g. `export SQS_QUEUE_URL=...` (`.env` is read only by Docker Compose).
+
+### Option A: Launch Containers (API on port 8081)
 
 ```text
 docker compose up --build
 ```
-## Option B: Start Services
+## Option B: Start Services (API on port 8080 by default; set `PORT` to change)
 
 ### Start the worker engine (Terminal 1):
 
@@ -127,6 +148,7 @@ POST /jobs — Submits a prompt for asynchronous LLM processing.
 Example curl
 
 ```text
+# use port 8080 when running with `go run`
 curl -X POST http://localhost:8081/jobs \
   -H "Content-Type: application/json" \
   -d '{
