@@ -23,7 +23,7 @@ Designed to handle heavy AI inference workloads by decoupling client HTTP reques
 
 | Layer | Technology | Key Details |
 | :--- | :--- | :--- |
-| **Language & Runtime** | Go 1.22+ | Standard `goroutines`, channels, `sync.WaitGroup` |
+| **Language & Runtime** | Go 1.25+ | Standard `goroutines`, channels, `sync.WaitGroup` |
 | **API Framework** | Gin Web Framework | High-performance routing & JSON binding |
 | **Message Broker** | AWS SQS (FIFO) | Ordered message execution & backpressure isolation |
 | **Persistence Layer** | Amazon DynamoDB | `PAY_PER_REQUEST` billing with lifecycle tracking |
@@ -39,14 +39,19 @@ aws-go-rag-platform/
 ├── cmd/
 │   ├── api/          # REST API HTTP Gateway (Gin)
 │   │   └── main.go
+│   ├── producer/     # Standalone sample job publisher
+│   │   └── main.go
 │   └── worker/       # Asynchronous Worker Pool Consumer
 │       └── main.go
 ├── internal/
-│   ├── queue/        # SQS polling logic & worker engine
+│   ├── queue/        # Job schema, SQS polling logic & worker pool
+│   │   ├── job.go
 │   │   └── worker.go
 │   └── store/        # DynamoDB persistence layer & state updates
 │       └── dynamo.go
-├── docs/             # Visual architecture diagrams and assets
+├── Dockerfile
+├── docker-compose.yml
+├── architecture.md
 ├── go.mod
 ├── go.sum
 └── README.md
