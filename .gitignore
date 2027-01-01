@@ -5,8 +5,8 @@
 
 # Binaries and build outputs
 /bin/
-api
-worker
+/api
+/worker
 
 # OS and Editor artifacts
 .DS_Store
